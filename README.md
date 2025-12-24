@@ -16,7 +16,7 @@
 
 ## Features
 
-- Injury news trading (ESPN)
+- Injury news trading (ESPN + Nitter RSS)
 - Parameter evolution (StrategyEvolver)
 - Strategy rule evolution (text-based)
 - Paper trading support
