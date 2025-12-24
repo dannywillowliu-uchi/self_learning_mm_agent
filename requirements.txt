@@ -1,0 +1,25 @@
+# Core dependencies
+requests>=2.28.0
+python-dotenv>=1.0.0
+cryptography>=41.0.0
+pandas>=2.0.0
+numpy>=1.24.0
+sqlalchemy>=2.0.0
+
+# Web server
+flask>=2.3.0
+flask-socketio>=5.3.0
+eventlet>=0.33.0
+gunicorn>=21.0.0
+
+# LLM
+anthropic>=0.18.0
+
+# Development dependencies
+pytest>=7.0.0
+pytest-cov>=4.0.0
+black>=23.0.0
+ruff>=0.1.0
+
+# Browser automation (optional, for token extraction if needed)
+playwright>=1.57.0
