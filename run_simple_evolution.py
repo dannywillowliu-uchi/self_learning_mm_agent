@@ -53,14 +53,19 @@ def main():
     else:
         print("[Config] Running in PAPER mode")
 
+    # Configuration from environment
+    sports_filter = os.getenv('SPORTS_FILTER', 'NBA,NFL,SOCCER').split(',')
+    markets_limit = int(os.getenv('MARKETS_LIMIT', '50'))
+    position_exit_minutes = int(os.getenv('POSITION_EXIT_MINUTES', '30'))  # Exit positions after X minutes
+    
     # Create engine with SIMPLE mode configuration
     engine = AutonomousTradingEngine(
         kalshi_client=kalshi_client,
         paper_mode=paper_mode,
         
-        # Simple mode: Focus on injury news
-        sports_filter=['NBA'],  # Start with NBA only
-        entry_only_mode=True,  # Entry-only trading
+        # Market configuration
+        sports_filter=sports_filter,
+        entry_only_mode=False,  # Allow exits (time-based)
         pre_game_only=True,  # Pre-game markets only
         
         # Evolution settings (StrategyEvolver only, no HexMachina)
@@ -75,8 +80,8 @@ def main():
     )
 
     # Load markets
-    print("\n[Engine] Loading markets...")
-    engine.load_markets_from_kalshi(sports=['NBA'], limit=20)
+    print(f"\n[Engine] Loading markets (sports: {sports_filter}, limit: {markets_limit})...")
+    engine.load_markets_from_kalshi(sports=sports_filter, limit=markets_limit)
     print(f"[Engine] Loaded {len(engine.markets)} markets")
 
     # Setup signal handler for graceful shutdown

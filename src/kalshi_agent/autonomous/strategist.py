@@ -103,16 +103,17 @@ class LLMStrategist:
     def __init__(
         self,
         memory: TradeMemory = None,
-        model: str = "claude-sonnet-4-20250514",
+        model: str = None,  # Default from env var
         use_extended_thinking: bool = True,
-        thinking_budget: int = 10000,
+        thinking_budget: int = None,  # Default from env var
         max_position_per_market: int = 5000,  # $50 max per market
         max_total_exposure: int = 50000,  # $500 total
     ):
         self.memory = memory or get_trade_memory()
-        self.model = model
+        # Cost optimization: Allow model and thinking budget to be configured via env vars
+        self.model = model or os.getenv('STRATEGIST_MODEL', 'claude-sonnet-4-20250514')
         self.use_extended_thinking = use_extended_thinking
-        self.thinking_budget = thinking_budget
+        self.thinking_budget = thinking_budget or int(os.getenv('STRATEGIST_THINKING_BUDGET', '5000'))  # Reduced default: 5k instead of 10k
 
         # Risk limits
         self.max_position_per_market = max_position_per_market
@@ -184,8 +185,16 @@ class LLMStrategist:
             price_context=price_context,
         )
 
+        # Cost optimization: Check if we should use thinking based on fast filter confidence
+        # This is passed via price_context if available
+        use_thinking_for_this_call = self.use_extended_thinking
+        if price_context and 'fast_filter_confidence' in price_context:
+            min_confidence = float(os.getenv('USE_THINKING_MIN_CONFIDENCE', '0.0'))
+            if min_confidence > 0 and price_context['fast_filter_confidence'] < min_confidence:
+                use_thinking_for_this_call = False
+        
         # Call LLM
-        response = self._call_llm(prompt)
+        response = self._call_llm(prompt, use_thinking=use_thinking_for_this_call)
 
         if not response:
             return TradeDecision(
@@ -404,7 +413,11 @@ Output ONLY the JSON, no other text.
             return None
 
         use_thinking = use_thinking if use_thinking is not None else self.use_extended_thinking
-
+        
+        # Cost optimization: Conditional thinking - only use for high-confidence opportunities
+        # This is handled at the call site (engine.py) based on fast filter confidence
+        # For now, respect the use_thinking parameter
+        
         try:
             headers = {
                 'x-api-key': self.api_key,
@@ -412,9 +425,13 @@ Output ONLY the JSON, no other text.
                 'content-type': 'application/json',
             }
 
+            # Cost optimization: Reduce max_tokens (configurable via env var)
+            default_max_tokens = 8000 if use_thinking else 2000
+            max_tokens = int(os.getenv('STRATEGIST_MAX_TOKENS', str(default_max_tokens)))
+            
             body = {
                 'model': self.model,
-                'max_tokens': 16000 if use_thinking else 2000,
+                'max_tokens': max_tokens,
                 'messages': [{'role': 'user', 'content': prompt}],
             }
 
@@ -503,10 +520,33 @@ Output ONLY the JSON, no other text.
 
     def update_strategy_rules(self, new_rules: List[str]):
         """Update strategy rules (called by evolver)."""
+        old_rules = self.strategy_rules.copy()
         self.strategy_rules = new_rules
         
-        # Simple mode: No HexMachina strategy reloading
-        print(f"[LLMStrategist] Updated strategy rules: {len(new_rules)} rules")
+        # Show what changed
+        if old_rules != new_rules:
+            print(f"[LLMStrategist] Strategy rules updated: {len(new_rules)} rules")
+            print(f"[LLMStrategist] === CURRENT STRATEGY RULES ===")
+            for i, rule in enumerate(new_rules, 1):
+                print(f"[LLMStrategist]   {i}. {rule}")
+            
+            # Show what changed
+            old_set = set(old_rules)
+            new_set = set(new_rules)
+            added = new_set - old_set
+            removed = old_set - new_set
+            
+            if added:
+                print(f"[LLMStrategist] === NEW RULES ADDED ===")
+                for rule in added:
+                    print(f"[LLMStrategist]   + {rule}")
+            
+            if removed:
+                print(f"[LLMStrategist] === RULES REMOVED ===")
+                for rule in removed:
+                    print(f"[LLMStrategist]   - {rule}")
+        else:
+            print(f"[LLMStrategist] Strategy rules unchanged: {len(new_rules)} rules")
     
     # HexMachina strategy application removed in simple mode
 

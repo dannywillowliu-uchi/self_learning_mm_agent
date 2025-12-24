@@ -20,6 +20,7 @@ import concurrent.futures
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Optional, Any, Tuple, Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from .types import NewsEvent, NewsType, ImpactLevel
 from .teams import TeamNormalizer, get_team_normalizer
@@ -192,6 +193,13 @@ class ActiveMarket:
         if not self.game_time:
             return True  # Assume pre-game if unknown
         return datetime.now(timezone.utc) < self.game_time
+    
+    @property
+    def is_live(self) -> bool:
+        """Check if game is currently live (has started)."""
+        if not self.game_time:
+            return False  # Assume not live if unknown
+        return datetime.now(timezone.utc) >= self.game_time
 
     def to_market_state(self, position: int = 0) -> MarketState:
         """Convert to MarketState for strategist."""
@@ -250,6 +258,15 @@ class AutonomousTradingEngine:
         self.pre_game_only = pre_game_only
         self.entry_only_mode = entry_only_mode
         
+        # Exit configuration
+        self.position_exit_minutes = int(os.getenv('POSITION_EXIT_MINUTES', '30'))  # Exit positions after X minutes
+        
+        # Blacklist configuration
+        # Can be set via MARKET_BLACKLIST env var (comma-separated) or blacklist.txt file
+        self.blacklist_path = Path(data_db_path).parent / 'blacklist.txt' if 'data' in data_db_path else Path('data/blacklist.txt')
+        self.blacklist_path.parent.mkdir(parents=True, exist_ok=True)
+        self.blacklist: set = set()  # Will be loaded in _load_blacklist()
+        
         # Backward compatibility: if nba_only was used, convert to sports_filter
         # (This is handled by checking if sports_filter is None above)
 
@@ -268,12 +285,25 @@ class AutonomousTradingEngine:
             paper_mode=paper_mode,
         )
         self.reasoning_evolver = get_reasoning_evolver()
+        
+        # Database logger
+        from .db_logger import get_db_logger
+        db_path = data_db_path.replace('.db', '_log.db') if data_db_path.endswith('.db') else 'data/trading_log.db'
+        self.db_logger = get_db_logger(db_path=db_path)
+        
+        # Source speed analyzer
+        from .source_analyzer import get_source_analyzer
+        self.source_analyzer = get_source_analyzer()
 
         # Fast filter LLM (two-tier architecture)
         self.fast_filter = FastFilterLLM(
             model=os.getenv('FAST_FILTER_MODEL', 'claude-3-haiku-20240307'),
             min_confidence=float(os.getenv('FAST_FILTER_MIN_CONFIDENCE', '0.7')),
         )
+        
+        # Priced-in analyzer (LLM-based, learns from outcomes)
+        from .priced_in_analyzer import get_priced_in_analyzer
+        self.priced_in_analyzer = get_priced_in_analyzer(memory=self.memory)
 
         # News monitor (with Nitter RSS integration)
         # Use sports_filter for news sources, or default to NBA if not set
@@ -290,6 +320,9 @@ class AutonomousTradingEngine:
         # Price movement logging
         self.price_movement_logs: List[PriceMovementLog] = []
         self._news_prices: Dict[str, Dict[str, float]] = {}  # news_id -> {ticker: price_at_news}
+        
+        # Load blacklist
+        self.blacklist = self._load_blacklist()
 
         # Data collection for backtesting
         self.data_collection_enabled = data_collection_enabled
@@ -347,6 +380,15 @@ class AutonomousTradingEngine:
         self.trades_executed = 0
         self.news_filtered = 0  # News rejected by fast filter
         self.news_processed = 0  # News that passed to full analysis
+        
+        # Strategist call throttling (reduce LLM calls)
+        self._strategist_call_interval_minutes = float(os.getenv('STRATEGIST_CALL_INTERVAL_MINUTES', '5.0'))  # Call strategist every 5 minutes
+        self._last_strategist_call: Optional[datetime] = None
+        self._pending_news_events: List[Tuple[NewsEvent, ActiveMarket]] = []  # Queue for news events waiting for strategist
+        
+        # Rule perturbation (natural variation)
+        self._rule_perturbation_interval_minutes = float(os.getenv('RULE_PERTURBATION_INTERVAL_MINUTES', '30.0'))  # Perturb rules every 30 minutes
+        self._last_rule_perturbation: Optional[datetime] = None
 
     def add_market(
         self,
@@ -356,7 +398,13 @@ class AutonomousTradingEngine:
         teams: List[str],
         game_time: Optional[datetime] = None,
     ):
-        """Add a market to monitor with filtering based on isolation strategy."""
+        """Add a market to monitor. Checks blacklist before adding."""
+        # Check blacklist first
+        if self.is_blacklisted(ticker):
+            print(f"[Engine] Skipping {ticker}: blacklisted")
+            return False
+        
+        # Filter 1: Sports filter (NBA, NFL, SOCCER)
         # Filter 1: Sports filter (NBA, NFL, SOCCER)
         if self.sports_filter and sport not in self.sports_filter:
             print(f"[Engine] Skipping {ticker}: sport {sport} not in filter {self.sports_filter}")
@@ -464,6 +512,10 @@ class AutonomousTradingEngine:
         if self.data_collector:
             self.data_collector.stop()
             print(f"[Engine] Data collector stats: {self.data_collector.get_stats()}")
+        
+        # Close database logger
+        if hasattr(self, 'db_logger'):
+            self.db_logger.close()
 
         if self._main_thread:
             self._main_thread.join(timeout=10)
@@ -485,24 +537,172 @@ class AutonomousTradingEngine:
                 # 2. Check existing positions for exits
                 self._check_position_exits()
 
-                # 3. Sync strategy rules with evolver
-                self.strategist.update_strategy_rules(self.evolver.get_current_rules())
+                # 3. Sync strategy rules with evolver (throttled)
+                self._update_strategy_rules_throttled()
+                
+                # 4. Process pending news events if strategist is ready
+                self._process_pending_news_events()
 
-                # 4. Check live order fills (if live mode)
+                # 5. Check live order fills (if live mode)
                 if not self.paper_mode:
                     self.executor.check_live_fills()
 
-                # 5. Check for settlements periodically (every ~5 minutes)
+                # 6. Check for settlements periodically (every ~5 minutes)
                 settlement_check_counter += 1
                 if settlement_check_counter >= 60:  # Every 60 iterations (5 sec * 60 = 5 min)
                     self._check_settlements()
                     settlement_check_counter = 0
+                    
+                    # Log performance snapshot every 5 minutes
+                    try:
+                        status = self.get_status()
+                        self.db_logger.log_performance_snapshot(
+                            total_trades=status['memory']['total_trades'],
+                            wins=status['memory']['wins'],
+                            losses=status['memory']['losses'],
+                            win_rate=status['memory']['win_rate'],
+                            total_pnl_cents=status['memory']['total_pnl'],
+                            avg_pnl_cents=status['memory'].get('avg_pnl', 0),
+                            positions_count=len(self.positions.get_position_map()),
+                            markets_monitored=len(self.markets),
+                        )
+                    except Exception as e:
+                        print(f"[Engine] Error logging performance snapshot: {e}")
 
             except Exception as e:
                 print(f"[Engine] Error in main loop: {e}")
 
             # Wait before next iteration
             self._stop_event.wait(5)  # 5 second cycle
+    
+    def _update_strategy_rules_throttled(self):
+        """Update strategy rules with throttling and periodic perturbation."""
+        now = datetime.now(timezone.utc)
+        
+        # Check if it's time for rule perturbation (every 30 minutes)
+        should_perturb = False
+        if self._last_rule_perturbation is None:
+            should_perturb = True
+        else:
+            minutes_since_perturbation = (now - self._last_rule_perturbation).total_seconds() / 60
+            if minutes_since_perturbation >= self._rule_perturbation_interval_minutes:
+                should_perturb = True
+        
+        if should_perturb:
+            # Apply natural perturbation to rules
+            self._perturb_strategy_rules()
+            self._last_rule_perturbation = now
+        
+        # Always sync with evolver (but perturbation may have changed them)
+        self.strategist.update_strategy_rules(self.evolver.get_current_rules())
+    
+    def _perturb_strategy_rules(self):
+        """Apply natural perturbation to strategy rules to prevent stagnation.
+        
+        This adds small random variations to keep the strategy evolving naturally,
+        even when the evolver isn't making major changes.
+        """
+        current_rules = self.evolver.get_current_rules()
+        if not current_rules:
+            return
+        
+        import random
+        
+        # Small probability of adding/removing/modifying a rule
+        perturbation_chance = 0.3  # 30% chance of perturbation
+        
+        if random.random() < perturbation_chance:
+            perturbation_type = random.choice(['add', 'modify', 'reorder'])
+            
+            if perturbation_type == 'add' and len(current_rules) < 15:
+                # Add a slight variation of an existing rule
+                base_rule = random.choice(current_rules)
+                variations = [
+                    base_rule.replace("Prioritize", "Strongly prioritize"),
+                    base_rule.replace("Avoid", "Minimize"),
+                    base_rule.replace("Enter", "Consider entering"),
+                    f"Apply {base_rule.lower()} with increased caution",
+                ]
+                new_rule = random.choice(variations)
+                if new_rule not in current_rules:
+                    current_rules.append(new_rule)
+                    print(f"[Engine] Rule perturbation: Added variation - {new_rule[:60]}...")
+            
+            elif perturbation_type == 'modify' and len(current_rules) > 3:
+                # Modify an existing rule slightly
+                idx = random.randint(0, len(current_rules) - 1)
+                old_rule = current_rules[idx]
+                modifications = {
+                    "high-impact": "very high-impact",
+                    "information edge": "significant information edge",
+                    "30 minutes": "45 minutes",
+                    "confidence": "high confidence",
+                    "larger size": "moderate size",
+                }
+                new_rule = old_rule
+                for old_phrase, new_phrase in modifications.items():
+                    if old_phrase in old_rule.lower():
+                        new_rule = old_rule.replace(old_phrase, new_phrase)
+                        break
+                
+                if new_rule != old_rule:
+                    current_rules[idx] = new_rule
+                    print(f"[Engine] Rule perturbation: Modified - {old_rule[:50]}... → {new_rule[:50]}...")
+            
+            elif perturbation_type == 'reorder' and len(current_rules) > 2:
+                # Reorder rules (changes priority)
+                random.shuffle(current_rules)
+                print(f"[Engine] Rule perturbation: Reordered {len(current_rules)} rules")
+            
+            # Update evolver's current version with perturbed rules
+            if self.evolver.current_version:
+                self.evolver.current_version.rules = current_rules.copy()
+                self.evolver._save()
+    
+    def _process_pending_news_events(self):
+        """Process queued news events when strategist throttling allows."""
+        if not self._pending_news_events:
+            return
+        
+        now = datetime.now(timezone.utc)
+        if self._last_strategist_call is None:
+            return
+        
+        minutes_since_last_call = (now - self._last_strategist_call).total_seconds() / 60
+        if minutes_since_last_call < self._strategist_call_interval_minutes:
+            return
+        
+        # Process pending events (batch them)
+        print(f"[Engine] Processing {len(self._pending_news_events)} pending news events")
+        
+        # Process up to 5 events per batch to avoid overwhelming
+        batch_size = 5
+        events_to_process = self._pending_news_events[:batch_size]
+        self._pending_news_events = self._pending_news_events[batch_size:]
+        
+        # Update timestamp once for this batch
+        self._last_strategist_call = now
+        
+        for event, market in events_to_process:
+            # Re-check if market is still valid
+            if market.ticker not in self.markets:
+                continue
+            
+            # Get updated market reference
+            updated_market = self.markets.get(market.ticker)
+            if not updated_market:
+                continue
+            
+            # Process the event (bypass throttling since we already checked)
+            try:
+                # Temporarily bypass throttling for this call
+                old_last_call = self._last_strategist_call
+                self._last_strategist_call = now  # Set to now to bypass throttling check
+                self._analyze_and_trade(event, updated_market)
+                self._last_strategist_call = old_last_call  # Restore
+            except Exception as e:
+                print(f"[Engine] Error processing pending event: {e}")
+                self._last_strategist_call = old_last_call  # Restore on error
 
     def _code_evolution_loop(self):
         """Background loop for code evolution (disabled in simple mode)."""
@@ -519,9 +719,35 @@ class AutonomousTradingEngine:
         # First, evolve reasoning rules based on accumulated analyses
         if self.reasoning_evolution_enabled:
             print("[Engine] Evolving reasoning rules...")
+            old_rules = self.reasoning_evolver.rules.copy()
             new_rules = self.reasoning_evolver.evolve_rules()
             if new_rules:
                 print(f"[Engine] Evolved {len(new_rules)} reasoning rules")
+                # Log reasoning evolution to database
+                try:
+                    self.db_logger.log_reasoning_evolution(
+                        rules_before=old_rules,
+                        rules_after=new_rules,
+                        flaw_counts=self.reasoning_evolver.flaw_counts.copy(),
+                        calibration_data={
+                            'confidence_buckets': {
+                                k: {
+                                    'predictions': v['predictions'],
+                                    'correct': v['correct'],
+                                }
+                                for k, v in self.reasoning_evolver.calibration.confidence_buckets.items()
+                            }
+                        },
+                        reasoning=f"Evolved {len(new_rules)} reasoning rules based on performance analysis",
+                    )
+                except Exception as e:
+                    print(f"[Engine] Error logging reasoning evolution: {e}")
+        
+        # Evolve priced-in analyzer reasoning
+        try:
+            self.priced_in_analyzer.evolve_reasoning()
+        except Exception as e:
+            print(f"[Engine] Error evolving priced-in analyzer: {e}")
 
         # Gather performance data
         performance_data = {
@@ -598,11 +824,20 @@ class AutonomousTradingEngine:
         """Update prices for all monitored markets using real Kalshi data."""
         for ticker, market in list(self.markets.items()):
             try:
-                # Check if market is still pre-game
-                if not market.is_pre_game:
-                    print(f"[Engine] Market {ticker} game started - removing")
-                    self.remove_market(ticker)
-                    continue
+                # Check if market is live (game started)
+                if market.is_live:
+                    # Keep monitoring live markets for position exits, but don't remove yet
+                    # (we need to track prices for exiting positions)
+                    # Only remove if we have no positions in this market
+                    position = self.positions.get_position(ticker)
+                    if not position:
+                        print(f"[Engine] Market {ticker} game started - removing (no positions)")
+                        self.remove_market(ticker)
+                        continue
+                    else:
+                        # Keep market but mark as live (won't trade on it)
+                        print(f"[Engine] Market {ticker} game started - keeping for position exit tracking")
+                        continue
 
                 # Check if too close to game
                 mins = market.minutes_until_game
@@ -622,7 +857,77 @@ class AutonomousTradingEngine:
                     market.no_ask = market_data.get('no_ask', market.no_ask)
 
                     # Record price history for movement detection
+                    old_price = market.mid_price
                     market.record_price(trigger="poll")
+                    new_price = market.mid_price
+                    
+                    # Calculate price movements
+                    price_change_1min = None
+                    price_change_5min = None
+                    price_change_15min = None
+                    if market.price_history:
+                        price_1min = market.get_price_at(1)
+                        price_5min = market.get_price_at(5)
+                        price_15min = market.get_price_at(15)
+                        if price_1min:
+                            price_change_1min = new_price - price_1min
+                        if price_5min:
+                            price_change_5min = new_price - price_5min
+                        if price_15min:
+                            price_change_15min = new_price - price_15min
+                    
+                    # Get our position size
+                    position = self.positions.get_position(ticker)
+                    our_position_size = position.size if position else 0
+                    
+                    # Extract volume and order book data from market_data
+                    volume_24h = market_data.get('volume_24h') or market_data.get('volume')
+                    open_interest = market_data.get('open_interest') or market_data.get('oi')
+                    bid_depth = market_data.get('yes_bid_size') or market_data.get('bid_size')
+                    ask_depth = market_data.get('yes_ask_size') or market_data.get('ask_size')
+                    
+                    # Log trading activity (polling)
+                    self.db_logger.log_trading_activity(
+                        ticker=ticker,
+                        sport=market.sport,
+                        yes_bid=market.yes_bid,
+                        yes_ask=market.yes_ask,
+                        no_bid=market.no_bid,
+                        no_ask=market.no_ask,
+                        mid_price=new_price,
+                        spread=market.spread,
+                        activity_type='poll',
+                        volume_24h=volume_24h,
+                        open_interest=open_interest,
+                        our_position_size=our_position_size,
+                        price_change_1min=price_change_1min,
+                        price_change_5min=price_change_5min,
+                        price_change_15min=price_change_15min,
+                        bid_depth_size=bid_depth,
+                        ask_depth_size=ask_depth,
+                    )
+                    
+                    # Check for significant price movement (potential news reaction)
+                    if old_price > 0:
+                        price_move = abs(new_price - old_price)
+                        if price_move >= 2:  # 2+ cent move suggests news reaction
+                            # Check if we have recent news events for this market
+                            recent_news = [
+                                event_id for event_id in market.news_events
+                                if event_id in self._news_prices
+                            ]
+                            
+                            if recent_news:
+                                # Record market movement for source analysis
+                                for event_id in recent_news[-1:]:  # Most recent news
+                                    move_time = datetime.now(timezone.utc)
+                                    self.source_analyzer.record_market_movement(
+                                        news_event_id=event_id,
+                                        ticker=ticker,
+                                        move_time=move_time,
+                                        price_after_move=new_price,
+                                        move_magnitude_cents=price_move,
+                                    )
 
                     # Update game time if available
                     close_time = market_data.get('close_time')
@@ -664,47 +969,149 @@ class AutonomousTradingEngine:
         
         if not filter_result.is_tradable or filter_result.confidence < self.fast_filter.min_confidence:
             self.news_filtered += 1
-            print(f"[Engine] Fast filter rejected: {news_event.headline[:60]}... (confidence: {filter_result.confidence:.2f})")
+            source_display = news_event.source
+            if source_display.startswith('nitter_'):
+                source_display = f"@{source_display.replace('nitter_', '')}"
+            print(f"[Engine] Fast filter rejected [{source_display}]: {news_event.headline[:60]}... (confidence: {filter_result.confidence:.2f})")
             return
         
         # Fast filter passed - proceed to thorough analysis
-        print(f"[Engine] Fast filter passed: {news_event.headline[:60]}... (confidence: {filter_result.confidence:.2f})")
+        source_display = news_event.source
+        if source_display.startswith('nitter_'):
+            source_display = f"@{source_display.replace('nitter_', '')}"
+        print(f"[Engine] Fast filter passed [{source_display}]: {news_event.headline[:60]}... (confidence: {filter_result.confidence:.2f})")
         self.news_processed += 1
+        
+        # Cost optimization: Store filter confidence for conditional thinking
+        self._last_filter_confidence = filter_result.confidence
         
         # Find affected markets (with normalized team matching)
         affected_markets = self._match_news_to_markets(news_event)
 
         if not affected_markets:
-            print(f"[Engine] Fast filter passed but no matching markets for: {news_event.headline[:60]}...")
+            source_display = news_event.source
+            if source_display.startswith('nitter_'):
+                source_display = f"@{source_display.replace('nitter_', '')}"
+            print(f"[Engine] Fast filter passed [{source_display}] but no matching markets for: {news_event.headline[:60]}...")
             print(f"         News teams: {news_event.teams}, Monitored markets: {list(self.markets.keys())}")
             return
 
-        # Filter out markets on cooldown
+        # Filter out live markets and blacklisted markets
+        # Live markets have live traders who will price in news immediately
+        pre_game_markets = []
+        live_markets = []
+        blacklisted_markets = []
+        
+        for market in affected_markets:
+            # Check blacklist first
+            if self.is_blacklisted(market.ticker):
+                blacklisted_markets.append(market)
+                print(f"[Engine] Skipping {market.ticker}: blacklisted")
+                continue
+            
+            # Check if game is live
+            if market.is_live:
+                live_markets.append(market)
+                print(f"[Engine] Skipping {market.ticker}: game is live (started at {market.game_time.strftime('%H:%M:%S') if market.game_time else 'unknown'})")
+            else:
+                pre_game_markets.append(market)
+        
+        if not pre_game_markets:
+            reasons = []
+            if blacklisted_markets:
+                reasons.append(f"{len(blacklisted_markets)} blacklisted")
+            if live_markets:
+                reasons.append(f"{len(live_markets)} live")
+            print(f"[Engine] All {len(affected_markets)} affected markets filtered out ({', '.join(reasons)}) - skipping trading")
+            return
+        
+        affected_markets = pre_game_markets  # Only trade on pre-game, non-blacklisted markets
+
+        # Record price at news time BEFORE checking if already priced in
+        news_time = datetime.now(timezone.utc)
+        self._news_prices[news_event.event_id] = {}
+        for market in affected_markets:
+            market.record_price(trigger="news")
+            price_at_news = market.mid_price
+            self._news_prices[news_event.event_id][market.ticker] = price_at_news
+
+        # Check if news is already priced in using LLM-based analyzer
         tradeable_markets = []
         now = datetime.now(timezone.utc)
         for market in affected_markets:
+            # Filter 1: Cooldown check
             last_trade = self._trade_cooldowns.get(market.ticker)
             if last_trade:
                 minutes_since = (now - last_trade).total_seconds() / 60
                 if minutes_since < self.trade_cooldown_minutes:
                     print(f"[Engine] {market.ticker} on cooldown ({minutes_since:.1f}m < {self.trade_cooldown_minutes}m)")
                     continue
+            
+            # Filter 2: LLM-based priced-in analysis
+            price_at_news = self._news_prices[news_event.event_id].get(market.ticker)
+            
+            # Prepare price history for analyzer
+            price_history = []
+            for snapshot in market.price_history:
+                price_history.append({
+                    'timestamp': snapshot.timestamp,
+                    'price': snapshot.mid_price,
+                    'mid_price': snapshot.mid_price,
+                })
+            
+            # Calculate market volatility (std dev of recent prices)
+            recent_prices = [s.mid_price for s in market.price_history[-20:]]
+            volatility = None
+            if len(recent_prices) > 5:
+                import statistics
+                volatility = statistics.stdev(recent_prices) if len(recent_prices) > 1 else 0
+            
+            # LLM analyzes if news is already priced in
+            # Cost optimization: Use Haiku for simple cases (no significant price movement)
+            priced_in_analysis = self.priced_in_analyzer.analyze(
+                news_event=news_event,
+                market_ticker=market.ticker,
+                current_price=market.mid_price,
+                price_history=price_history,
+                market_volatility=volatility,
+                use_haiku_for_simple=True,  # Use Haiku for simple cases to save costs
+            )
+            
+            if priced_in_analysis.is_priced_in and priced_in_analysis.confidence >= 0.7:
+                # LLM determined news is already priced in
+                print(f"[Engine] {market.ticker} - News already priced in (confidence: {priced_in_analysis.confidence:.2f})")
+                print(f"         Reasoning: {priced_in_analysis.reasoning[:100]}...")
+                
+                # Still log the news detection but skip trading
+                log = PriceMovementLog(
+                    event_id=news_event.event_id,
+                    ticker=market.ticker,
+                    event_type="news_detected",
+                    event_time=news_time,
+                    price_at_event=market.mid_price,
+                    price_1min_before=market.get_price_at(1),
+                    price_5min_before=market.get_price_at(5),
+                    move_since_news=None,
+                )
+                self.price_movement_logs.append(log)
+                continue
+            
+            # LLM says proceed (or low confidence - proceed with caution)
+            if priced_in_analysis.recommendation == "skip":
+                print(f"[Engine] {market.ticker} - LLM recommends skipping: {priced_in_analysis.reasoning[:100]}...")
+                continue
+            
             tradeable_markets.append(market)
 
         if not tradeable_markets:
-            print(f"[Engine] All {len(affected_markets)} affected markets on cooldown")
+            print(f"[Engine] All {len(affected_markets)} affected markets filtered out (cooldown or already priced in)")
             return
 
         print(f"[Engine] Tier 2: Analyzing {len(tradeable_markets)} markets with thorough LLM")
 
-        # Record price at news time for each affected market
-        news_time = datetime.now(timezone.utc)
-        self._news_prices[news_event.event_id] = {}
+        # Log news detection for tradeable markets and record source detection
         for market in tradeable_markets:
-            market.record_price(trigger="news")
-            price_at_news = market.mid_price
-
-            # Log news detection event
+            price_at_news = self._news_prices[news_event.event_id][market.ticker]
             log = PriceMovementLog(
                 event_id=news_event.event_id,
                 ticker=market.ticker,
@@ -715,12 +1122,53 @@ class AutonomousTradingEngine:
                 price_5min_before=market.get_price_at(5),
             )
             self.price_movement_logs.append(log)
-            self._news_prices[news_event.event_id][market.ticker] = price_at_news
-
-            # Check if price already moved
-            move_5min = market.get_recent_movement(5)
-            if move_5min and abs(move_5min['move_cents']) >= 2:
-                print(f"[Engine] {market.ticker} already moved {move_5min['move_cents']:+.1f}c in last 5min")
+            
+            # Record source detection for speed analysis
+            self.source_analyzer.record_detection(
+                news_event=news_event,
+                price_at_detection=price_at_news,
+            )
+            
+            # Log trading activity for news detection
+            position = self.positions.get_position(market.ticker)
+            our_position_size = position.size if position else 0
+            price_change_1min = None
+            price_change_5min = None
+            price_change_15min = None
+            if market.price_history:
+                price_1min = market.get_price_at(1)
+                price_5min = market.get_price_at(5)
+                price_15min = market.get_price_at(15)
+                if price_1min:
+                    price_change_1min = price_at_news - price_1min
+                if price_5min:
+                    price_change_5min = price_at_news - price_5min
+                if price_15min:
+                    price_change_15min = price_at_news - price_15min
+            
+            # Get market data for volume
+            market_data = self.data_client.get_market(market.ticker)
+            volume_24h = market_data.get('volume_24h') or market_data.get('volume') if market_data else None
+            open_interest = market_data.get('open_interest') or market_data.get('oi') if market_data else None
+            
+            self.db_logger.log_trading_activity(
+                ticker=market.ticker,
+                sport=market.sport,
+                yes_bid=market.yes_bid,
+                yes_ask=market.yes_ask,
+                no_bid=market.no_bid,
+                no_ask=market.no_ask,
+                mid_price=price_at_news,
+                spread=market.spread,
+                activity_type='news',
+                volume_24h=volume_24h,
+                open_interest=open_interest,
+                our_position_size=our_position_size,
+                price_change_1min=price_change_1min,
+                price_change_5min=price_change_5min,
+                price_change_15min=price_change_15min,
+                news_event_id=news_event.event_id,
+            )
 
         # Analyze markets in parallel
         futures = []
@@ -797,18 +1245,45 @@ class AutonomousTradingEngine:
             # Convert to market state with price movement context
             market_state = market.to_market_state(position=current_position)
 
-            # Tier 2: Thorough LLM analysis (only called if fast filter passed)
-            decision = self.strategist.analyze_opportunity(
-                news_event=event,
-                market_state=market_state,
-                all_positions=position_map,
-                price_context={
+            # Tier 2: Thorough LLM analysis (THROTTLED - only call every 5 minutes)
+            # Check if we should call strategist now or queue it
+            now = datetime.now(timezone.utc)
+            should_call_now = False
+            
+            if self._last_strategist_call is None:
+                # First call - allow it
+                should_call_now = True
+            else:
+                minutes_since_last_call = (now - self._last_strategist_call).total_seconds() / 60
+                if minutes_since_last_call >= self._strategist_call_interval_minutes:
+                    should_call_now = True
+            
+            if should_call_now:
+                # Call strategist now
+                self._last_strategist_call = now
+                
+                # Cost optimization: Pass fast filter confidence for conditional thinking
+                price_context_dict = {
                     'price_at_news': price_at_news,
                     'current_price': current_price,
                     'move_since_news': move_since_news,
                     'move_5min': move_5min,
-                } if price_at_news else None,
-            )
+                    'fast_filter_confidence': getattr(self, '_last_filter_confidence', 1.0),  # Pass filter confidence
+                } if price_at_news else {'fast_filter_confidence': getattr(self, '_last_filter_confidence', 1.0)}
+                
+                decision = self.strategist.analyze_opportunity(
+                    news_event=event,
+                    market_state=market_state,
+                    all_positions=position_map,
+                    price_context=price_context_dict,
+                )
+            else:
+                # Queue for later processing
+                minutes_until_next = self._strategist_call_interval_minutes - (now - self._last_strategist_call).total_seconds() / 60
+                print(f"[Engine] Strategist throttled - queuing event (next call in {minutes_until_next:.1f}min)")
+                self._pending_news_events.append((event, market))
+                # Return early - will process when throttling allows
+                return
 
             decision_end = datetime.now(timezone.utc)
             self.decisions_made += 1
@@ -833,6 +1308,63 @@ class AutonomousTradingEngine:
             )
             self.price_movement_logs.append(log)
 
+            # Log decision to database
+            price_context = {
+                'price_at_news': price_at_news,
+                'current_price': current_price,
+                'move_since_news': move_since_news,
+                'move_5min': move_5min,
+            }
+            decision_id = self.db_logger.log_decision(
+                decision=decision,
+                news_event_id=event.event_id,
+                ticker=market.ticker,
+                price_context=price_context,
+                was_executed=False,  # Will update if executed
+            )
+            
+            # Log trading activity for decision
+            position = self.positions.get_position(market.ticker)
+            our_position_size = position.size if position else 0
+            price_change_1min = None
+            price_change_5min = None
+            price_change_15min = None
+            if market.price_history:
+                price_1min = market.get_price_at(1)
+                price_5min = market.get_price_at(5)
+                price_15min = market.get_price_at(15)
+                if price_1min:
+                    price_change_1min = current_price - price_1min
+                if price_5min:
+                    price_change_5min = current_price - price_5min
+                if price_15min:
+                    price_change_15min = current_price - price_15min
+            
+            # Get market data for volume
+            market_data = self.data_client.get_market(market.ticker)
+            volume_24h = market_data.get('volume_24h') or market_data.get('volume') if market_data else None
+            open_interest = market_data.get('open_interest') or market_data.get('oi') if market_data else None
+            
+            self.db_logger.log_trading_activity(
+                ticker=market.ticker,
+                sport=market.sport,
+                yes_bid=market.yes_bid,
+                yes_ask=market.yes_ask,
+                no_bid=market.no_bid,
+                no_ask=market.no_ask,
+                mid_price=current_price,
+                spread=market.spread,
+                activity_type='decision',
+                volume_24h=volume_24h,
+                open_interest=open_interest,
+                our_position_size=our_position_size,
+                price_change_1min=price_change_1min,
+                price_change_5min=price_change_5min,
+                price_change_15min=price_change_15min,
+                news_event_id=event.event_id,
+                decision_id=decision_id,
+            )
+
             # Log decision
             move_str = f" | Moved {move_since_news:+.1f}c since news" if move_since_news else ""
             latency_str = f" | Latency: {latency_ms:.0f}ms" if latency_ms else ""
@@ -844,6 +1376,15 @@ class AutonomousTradingEngine:
             if decision.action == TradeAction.EXIT:
                 if self.entry_only_mode:
                     print(f"[Engine] Skipping EXIT action (entry-only mode enabled)")
+                    # Update decision log
+                    self.db_logger.log_decision(
+                        decision=decision,
+                        news_event_id=event.event_id,
+                        ticker=market.ticker,
+                        price_context=price_context,
+                        was_executed=False,
+                        execution_reason="entry_only_mode enabled",
+                    )
                     return
                 # Allow EXIT if entry_only_mode is False
             
@@ -889,6 +1430,70 @@ class AutonomousTradingEngine:
                             latency_ms=(trade_time - news_time).total_seconds() * 1000 if news_time else None,
                         )
                         self.price_movement_logs.append(trade_log)
+                        
+                        # Update decision log with execution
+                        self.db_logger.log_decision(
+                            decision=decision,
+                            news_event_id=event.event_id,
+                            ticker=market.ticker,
+                            price_context=price_context,
+                            was_executed=True,
+                            execution_reason="Order placed",
+                            trade_id=order.trade_id if hasattr(order, 'trade_id') else None,
+                        )
+                        
+                        # Log trade to database (will be updated when outcome is known)
+                        trade_record = self.memory.trades.get(order.trade_id) if hasattr(order, 'trade_id') else None
+                        if trade_record:
+                            self.db_logger.log_trade(trade_record)
+                        
+                        # Log trading activity for trade execution
+                        position = self.positions.get_position(market.ticker)
+                        our_position_size = position.size if position else 0
+                        trade_price_change_1min = None
+                        trade_price_change_5min = None
+                        trade_price_change_15min = None
+                        if market.price_history:
+                            price_1min = market.get_price_at(1)
+                            price_5min = market.get_price_at(5)
+                            price_15min = market.get_price_at(15)
+                            if price_1min:
+                                trade_price_change_1min = market.mid_price - price_1min
+                            if price_5min:
+                                trade_price_change_5min = market.mid_price - price_5min
+                            if price_15min:
+                                trade_price_change_15min = market.mid_price - price_15min
+                        
+                        # Get market data for volume
+                        market_data = self.data_client.get_market(market.ticker)
+                        volume_24h = market_data.get('volume_24h') or market_data.get('volume') if market_data else None
+                        open_interest = market_data.get('open_interest') or market_data.get('oi') if market_data else None
+                        bid_depth = market_data.get('yes_bid_size') or market_data.get('bid_size') if market_data else None
+                        ask_depth = market_data.get('yes_ask_size') or market_data.get('ask_size') if market_data else None
+                        
+                        trade_id = order.trade_id if hasattr(order, 'trade_id') else None
+                        self.db_logger.log_trading_activity(
+                            ticker=market.ticker,
+                            sport=market.sport,
+                            yes_bid=market.yes_bid,
+                            yes_ask=market.yes_ask,
+                            no_bid=market.no_bid,
+                            no_ask=market.no_ask,
+                            mid_price=market.mid_price,
+                            spread=market.spread,
+                            activity_type='trade',
+                            volume_24h=volume_24h,
+                            open_interest=open_interest,
+                            our_position_size=our_position_size,
+                            price_change_1min=trade_price_change_1min,
+                            price_change_5min=trade_price_change_5min,
+                            price_change_15min=trade_price_change_15min,
+                            bid_depth_size=bid_depth,
+                            ask_depth_size=ask_depth,
+                            news_event_id=event.event_id,
+                            trade_id=trade_id,
+                            decision_id=decision_id,
+                        )
 
         except Exception as e:
             print(f"[Engine] Error analyzing {market.ticker}: {e}")
@@ -954,9 +1559,7 @@ class AutonomousTradingEngine:
 
     def _check_position_exits(self):
         """Check if any positions should be exited."""
-        # Skip exit checks if entry-only mode is enabled
-        if self.entry_only_mode:
-            return
+        now = datetime.now(timezone.utc)
         
         for ticker, position in self.positions.get_all_positions().items():
             if ticker not in self.markets:
@@ -967,10 +1570,7 @@ class AutonomousTradingEngine:
             # Update position price
             position.update_price(market.yes_bid if position.side == 'yes' else market.no_bid)
 
-            # Fast news monitoring removed - scrapers don't work
-            new_events = []
-
-            # Check if we should exit
+            # Get trade record
             trade_record = None
             for trade in self.memory.get_pending_trades():
                 if trade.ticker == ticker:
@@ -980,16 +1580,20 @@ class AutonomousTradingEngine:
             if not trade_record:
                 continue
 
-            # Get LLM exit decision
-            market_state = market.to_market_state(position=position.size)
-            exit_decision = self.strategist.evaluate_exit(
-                market_state=market_state,
-                trade_record=trade_record,
-                new_events=new_events,
-                entry_only_mode=self.entry_only_mode,
-            )
-
-            if exit_decision.action == TradeAction.EXIT:
+            # Check time-based exit (configurable minutes after entry)
+            time_held = (now - trade_record.timestamp).total_seconds() / 60
+            if time_held >= self.position_exit_minutes:
+                print(f"[Engine] Exiting {ticker}: held for {time_held:.1f}m (>= {self.position_exit_minutes}m)")
+                
+                # Create exit decision
+                exit_price = market.yes_bid if position.side == 'yes' else market.no_bid
+                exit_decision = TradeDecision(
+                    action=TradeAction.EXIT,
+                    ticker=ticker,
+                    reasoning=f"Time-based exit: held for {time_held:.1f} minutes (limit: {self.position_exit_minutes}m)",
+                    confidence=1.0,
+                )
+                
                 market_info = {
                     'ticker': market.ticker,
                     'title': market.title,
@@ -1004,7 +1608,102 @@ class AutonomousTradingEngine:
                 }
 
                 self.executor.execute_decision(exit_decision, market_info)
+                continue
 
+            # Skip LLM exit evaluation if entry-only mode is enabled
+            if self.entry_only_mode:
+                continue
+
+            # Fast news monitoring removed - scrapers don't work
+            new_events = []
+
+            # Get LLM exit decision (for non-time-based exits)
+            # Note: evaluate_exit may not exist in simple mode, skip if not available
+            if hasattr(self.strategist, 'evaluate_exit'):
+                market_state = market.to_market_state(position=position.size)
+                exit_decision = self.strategist.evaluate_exit(
+                    market_state=market_state,
+                    trade_record=trade_record,
+                    new_events=new_events,
+                    entry_only_mode=self.entry_only_mode,
+                )
+
+                if exit_decision.action == TradeAction.EXIT:
+                    market_info = {
+                        'ticker': market.ticker,
+                        'title': market.title,
+                        'sport': market.sport,
+                        'teams': market.teams,
+                        'game_time': market.game_time,
+                        'yes_bid': market.yes_bid,
+                        'yes_ask': market.yes_ask,
+                        'no_bid': market.no_bid,
+                        'no_ask': market.no_ask,
+                        'spread': market.spread,
+                    }
+
+                    self.executor.execute_decision(exit_decision, market_info)
+
+    def _load_blacklist(self) -> set:
+        """Load blacklist from file or environment variable."""
+        blacklist = set()
+        
+        # Check environment variable first (comma-separated)
+        env_blacklist = os.getenv('MARKET_BLACKLIST', '')
+        if env_blacklist:
+            for item in env_blacklist.split(','):
+                item = item.strip().upper()
+                if item:
+                    blacklist.add(item)
+        
+        # Load from file if it exists
+        if self.blacklist_path.exists():
+            try:
+                with open(self.blacklist_path, 'r') as f:
+                    for line in f:
+                        line = line.strip().upper()
+                        if line and not line.startswith('#'):
+                            blacklist.add(line)
+            except Exception as e:
+                print(f"[Engine] Error loading blacklist: {e}")
+        
+        if blacklist:
+            print(f"[Engine] Loaded {len(blacklist)} items in blacklist: {', '.join(sorted(blacklist)[:10])}{'...' if len(blacklist) > 10 else ''}")
+        
+        return blacklist
+    
+    def add_to_blacklist(self, ticker: str):
+        """Add a ticker to the blacklist."""
+        ticker = ticker.strip().upper()
+        self.blacklist.add(ticker)
+        self._save_blacklist()
+        print(f"[Engine] Added {ticker} to blacklist")
+    
+    def remove_from_blacklist(self, ticker: str):
+        """Remove a ticker from the blacklist."""
+        ticker = ticker.strip().upper()
+        if ticker in self.blacklist:
+            self.blacklist.remove(ticker)
+            self._save_blacklist()
+            print(f"[Engine] Removed {ticker} from blacklist")
+        else:
+            print(f"[Engine] {ticker} not in blacklist")
+    
+    def _save_blacklist(self):
+        """Save blacklist to file."""
+        try:
+            with open(self.blacklist_path, 'w') as f:
+                f.write("# Market blacklist - one ticker per line\n")
+                f.write("# Lines starting with # are ignored\n")
+                for ticker in sorted(self.blacklist):
+                    f.write(f"{ticker}\n")
+        except Exception as e:
+            print(f"[Engine] Error saving blacklist: {e}")
+    
+    def is_blacklisted(self, ticker: str) -> bool:
+        """Check if a ticker is blacklisted."""
+        return ticker.strip().upper() in self.blacklist
+    
     def _check_settlements(self):
         """
         Check for settled markets and update trade outcomes.
@@ -1059,6 +1758,20 @@ class AutonomousTradingEngine:
                     pnl_cents=pnl_cents,
                     was_correct=was_correct,
                 )
+                
+                # Update priced-in analyzer with outcome for learning
+                if trade.news_events:
+                    for news_event_id in trade.news_events:
+                        self.priced_in_analyzer.update_from_outcome(
+                            news_event_id=news_event_id,
+                            market_ticker=trade.ticker,
+                            trade_outcome={
+                                'was_correct': was_correct,
+                                'pnl_cents': pnl_cents,
+                                'entry_price': trade.entry_price,
+                                'exit_price': exit_price,
+                            },
+                        )
 
                 # Store settlement in data collector
                 if self.data_collector:
@@ -1154,22 +1867,45 @@ class AutonomousTradingEngine:
         print(f"[Engine] Loaded {len(self.markets)} markets")
 
     def _parse_teams_from_ticker(self, ticker: str, sport: str) -> List[str]:
-        """Parse team abbreviations from ticker."""
-        # This is a simplified parser - adjust based on actual ticker format
+        """Parse team abbreviations from ticker using TeamNormalizer."""
         teams = []
-
-        # Common team abbreviations
-        abbrevs = {
-            'NBA': ['LAL', 'LAC', 'GS', 'BOS', 'MIL', 'PHI', 'MIA', 'DEN', 'PHX', 'DAL'],
-            'NFL': ['KC', 'SF', 'DAL', 'PHI', 'BUF', 'MIA', 'BAL', 'CIN'],
-            'NHL': ['EDM', 'FLA', 'DAL', 'COL', 'VGK', 'TOR', 'BOS', 'NYR'],
-        }
-
-        for abbrev in abbrevs.get(sport, []):
-            if abbrev in ticker:
-                teams.append(abbrev)
-
-        return teams[:2]  # Max 2 teams
+        
+        # Get all team abbreviations for this sport from TeamNormalizer
+        if sport == 'NBA':
+            from .teams import NBA_TEAMS
+            team_dict = NBA_TEAMS
+        elif sport == 'NFL':
+            from .teams import NFL_TEAMS
+            team_dict = NFL_TEAMS
+        else:
+            # Fallback: try to extract using TeamNormalizer
+            team_dict = {}
+        
+        # Collect all abbreviations
+        all_abbrevs = []
+        for canonical, variations in team_dict.items():
+            all_abbrevs.extend(variations)
+        
+        # Find all team abbreviations that appear in the ticker
+        ticker_upper = ticker.upper()
+        found_teams = set()
+        
+        for abbrev in all_abbrevs:
+            abbrev_upper = abbrev.upper()
+            # Check if abbreviation appears in ticker
+            if abbrev_upper in ticker_upper:
+                # Normalize to get canonical abbreviation
+                normalized = self.team_normalizer.normalize(abbrev, sport)
+                if normalized:
+                    abbrev_canonical = self.team_normalizer.get_abbreviation(normalized, sport) or abbrev
+                else:
+                    abbrev_canonical = abbrev
+                
+                if abbrev_canonical:
+                    found_teams.add(abbrev_canonical)
+        
+        teams = list(found_teams)[:2]  # Max 2 teams
+        return teams
 
     def get_status(self) -> Dict:
         """Get engine status."""

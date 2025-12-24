@@ -245,6 +245,14 @@ class TradeMemory:
 
         self._update_stats()
         self._save()
+        
+        # Also log to database
+        try:
+            from .db_logger import get_db_logger
+            db_logger = get_db_logger()
+            db_logger.log_trade(trade)
+        except Exception as e:
+            print(f"[TradeMemory] Error logging to database: {e}")
 
         print(f"[TradeMemory] Recorded trade {trade.trade_id}: {trade.action} {trade.size}@{trade.entry_price}")
 
@@ -273,6 +281,14 @@ class TradeMemory:
         self._update_stats()
         self._update_patterns_from_trade(trade)
         self._save()
+        
+        # Also update database
+        try:
+            from .db_logger import get_db_logger
+            db_logger = get_db_logger()
+            db_logger.log_trade(trade)
+        except Exception as e:
+            print(f"[TradeMemory] Error updating database: {e}")
 
         outcome = "WIN" if was_correct else "LOSS" if was_correct is False else "UNKNOWN"
         print(f"[TradeMemory] Trade {trade_id} outcome: {outcome}, P&L: ${pnl_cents/100:.2f}")

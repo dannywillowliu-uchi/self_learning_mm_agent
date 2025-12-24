@@ -20,6 +20,7 @@ from typing import Dict, List, Optional, Tuple, Any, Callable
 from dataclasses import dataclass, field, asdict
 from queue import Queue, Empty
 from enum import Enum
+from pathlib import Path
 
 from .teams import get_team_normalizer
 
@@ -159,6 +160,55 @@ class ESPNNewsSource:
         # LLM client for team extraction (use Haiku for speed/cost)
         api_key = os.environ.get('ANTHROPIC_API_KEY')
         self.llm_client = anthropic.Anthropic(api_key=api_key) if api_key else None
+        
+        # Track ESPN data freshness for debugging
+        self._espn_timestamps: Dict[str, datetime] = {}  # event_id -> published_at
+        
+        # INCREMENTAL: Track last seen timestamp per source (for incremental fetching)
+        # Format: {source_type: {item_id: last_seen_timestamp}}
+        self._last_seen_timestamps: Dict[str, Dict[str, datetime]] = {
+            'injuries': {},
+            'news': {},
+            'updates': {},
+        }
+        
+        # Persist last seen state
+        self._state_file = Path('data/espn_last_seen.json')
+        self._load_espn_last_seen_state()
+    
+    def _load_espn_last_seen_state(self):
+        """Load last seen timestamps from disk."""
+        if self._state_file.exists():
+            try:
+                with open(self._state_file, 'r') as f:
+                    data = json.load(f)
+                    for source_type in ['injuries', 'news', 'updates']:
+                        if source_type in data:
+                            self._last_seen_timestamps[source_type] = {
+                                item_id: datetime.fromisoformat(timestamp)
+                                for item_id, timestamp in data[source_type].items()
+                            }
+            except Exception as e:
+                print(f"[ESPN] Error loading last seen state: {e}")
+    
+    def _save_espn_last_seen_state(self):
+        """Save last seen timestamps to disk."""
+        try:
+            # Ensure directory exists
+            self._state_file.parent.mkdir(parents=True, exist_ok=True)
+            
+            # Convert to JSON-serializable format
+            data = {}
+            for source_type in ['injuries', 'news', 'updates']:
+                data[source_type] = {
+                    item_id: timestamp.isoformat()
+                    for item_id, timestamp in self._last_seen_timestamps[source_type].items()
+                }
+            
+            with open(self._state_file, 'w') as f:
+                json.dump(data, f, indent=2)
+        except Exception as e:
+            print(f"[ESPN] Error saving last seen state: {e}")
 
     def _fetch(self, url: str, use_cache: bool = True) -> Optional[Dict]:
         """Fetch URL with optional caching."""
@@ -177,8 +227,13 @@ class ESPNNewsSource:
             print(f"[ESPN] Error fetching {url}: {e}")
             return None
 
-    def get_injuries(self, sport: str) -> List[NewsEvent]:
-        """Get injury reports for a sport."""
+    def get_injuries(self, sport: str, limit: int = 10) -> List[NewsEvent]:
+        """Get injury reports for a sport.
+        
+        Args:
+            sport: Sport type
+            limit: Maximum number of injuries to process (default: 10, optimized for frequent polling)
+        """
         events = []
         endpoints = self.ENDPOINTS.get(sport, {})
 
@@ -189,15 +244,31 @@ class ESPNNewsSource:
         if not data:
             return events
 
+        # Process injuries, but limit total number processed
+        total_processed = 0
         for team_data in data.get('injuries', []):
+            if total_processed >= limit:
+                break
+                
             team_name = team_data.get('team', {}).get('abbreviation', 'UNK')
             team_display_name = team_data.get('team', {}).get('displayName', '')
 
             for injury in team_data.get('injuries', []):
+                if total_processed >= limit:
+                    break
                 player = injury.get('athlete', {}).get('displayName', 'Unknown')
                 status = injury.get('status', 'unknown')
                 details = injury.get('details', {})
                 injury_type = details.get('type', 'unknown')
+                
+                # Extract timestamp from injury data (if available)
+                published_at = None
+                date_str = injury.get('date', '') or details.get('date', '')
+                if date_str:
+                    try:
+                        published_at = datetime.fromisoformat(date_str.replace('Z', '+00:00'))
+                    except:
+                        pass
 
                 # If team abbreviation is missing, use LLM to extract from context
                 if team_name == 'UNK':
@@ -211,11 +282,39 @@ class ESPNNewsSource:
 
                 # Create unique ID
                 event_id = f"espn_injury_{sport}_{team_name}_{player}_{status}".replace(' ', '_')
-
-                # Skip if we've seen this exact injury status
+                
+                # INCREMENTAL: Check if we've already seen this exact injury
                 if event_id in self._seen_headlines:
                     continue
+                
+                # INCREMENTAL: Check last seen timestamp for this injury
+                last_seen = self._last_seen_timestamps['injuries'].get(event_id)
+                if last_seen and published_at and published_at <= last_seen:
+                    continue  # Already processed this exact injury
+                
+                # Check if injury is old (more than 5 minutes old)
+                now = datetime.now(timezone.utc)
+                if published_at:
+                    age_seconds = (now - published_at).total_seconds()
+                    age_minutes = age_seconds / 60
+                    # Skip if older than 5 minutes
+                    if age_seconds > 300:  # 5 minutes = 300 seconds
+                        print(f"[ESPN] Skipping old injury (age: {age_minutes:.1f}min): {player} ({team_name}) - {status}")
+                        continue
+                    # Log timestamp for debugging (only process if within 5 minutes)
+                    self._espn_timestamps[event_id] = published_at
+                    print(f"[ESPN] NEW injury age: {age_minutes:.1f}min - {player} ({team_name}) - {status}")
+                else:
+                    # If no timestamp, skip it (can't verify freshness)
+                    print(f"[ESPN] Skipping injury without timestamp: {player} ({team_name}) - {status}")
+                    continue
+
+                # Mark as seen
                 self._seen_headlines.add(event_id)
+                # Update last seen timestamp
+                if published_at:
+                    self._last_seen_timestamps['injuries'][event_id] = published_at
+                    self._save_espn_last_seen_state()
 
                 # Assess impact
                 impact = self._assess_player_impact(sport, team_name, player, status)
@@ -236,11 +335,17 @@ class ESPNNewsSource:
                     players=[player],
                     detected_at=datetime.now(timezone.utc),
                 ))
+                total_processed += 1
 
         return events
 
-    def get_news(self, sport: str, limit: int = 10) -> List[NewsEvent]:
-        """Get recent news headlines."""
+    def get_news(self, sport: str, limit: int = 1) -> List[NewsEvent]:
+        """Get recent news headlines.
+        
+        Args:
+            sport: Sport type
+            limit: Maximum number of articles to process (default: 1, optimized for frequent polling)
+        """
         events = []
         endpoints = self.ENDPOINTS.get(sport, {})
 
@@ -251,14 +356,54 @@ class ESPNNewsSource:
         if not data:
             return events
 
+        # Process only most recent article (limit=1 for frequent polling)
         for article in data.get('articles', [])[:limit]:
             headline = article.get('headline', '')
             description = article.get('description', '')
+            
+            # Extract published timestamp from ESPN API
+            published_at = None
+            published_str = article.get('published', '') or article.get('publishedAt', '')
+            if published_str:
+                try:
+                    # ESPN uses ISO format: "2024-01-15T10:30:00Z"
+                    published_at = datetime.fromisoformat(published_str.replace('Z', '+00:00'))
+                except:
+                    pass
+            
+            # Check if article is old (more than 5 minutes old)
+            now = datetime.now(timezone.utc)
+            if published_at:
+                age_seconds = (now - published_at).total_seconds()
+                age_minutes = age_seconds / 60
+                # Skip if older than 5 minutes
+                if age_seconds > 300:  # 5 minutes = 300 seconds
+                    print(f"[ESPN] Skipping old news article (age: {age_minutes:.1f}min): {headline[:60]}...")
+                    continue
+                # Log timestamp for debugging (only process if within 1 minute)
+                event_id = f"espn_news_{hash(headline) % 1000000}"
+                self._espn_timestamps[event_id] = published_at
+                print(f"[ESPN] Article age: {age_minutes:.1f}min - {headline[:60]}...")
+            else:
+                # If no timestamp, skip it (can't verify freshness)
+                print(f"[ESPN] Skipping article without timestamp: {headline[:60]}...")
+                continue
 
-            # Skip if seen
+            # INCREMENTAL: Skip if seen
             if headline in self._seen_headlines:
                 continue
+            
+            # INCREMENTAL: Check last seen timestamp for this article
+            last_seen = self._last_seen_timestamps['news'].get(headline)
+            if last_seen and published_at and published_at <= last_seen:
+                continue  # Already processed this exact article
+            
+            # Mark as seen
             self._seen_headlines.add(headline)
+            # Update last seen timestamp
+            if published_at:
+                self._last_seen_timestamps['news'][headline] = published_at
+                self._save_espn_last_seen_state()
 
             # Parse teams and players from headline
             teams, players = self._extract_entities(sport, headline + ' ' + description)
@@ -289,8 +434,13 @@ class ESPNNewsSource:
 
         return events
 
-    def get_game_updates(self, sport: str) -> List[NewsEvent]:
-        """Get game status updates (postponements, delays, etc.)."""
+    def get_game_updates(self, sport: str, limit: int = 5) -> List[NewsEvent]:
+        """Get game status updates (postponements, delays, etc.).
+        
+        Args:
+            sport: Sport type
+            limit: Maximum number of game events to process (default: 5, optimized for frequent polling)
+        """
         events = []
         endpoints = self.ENDPOINTS.get(sport, {})
 
@@ -301,7 +451,8 @@ class ESPNNewsSource:
         if not data:
             return events
 
-        for event in data.get('events', []):
+        # Process only most recent game events (limit)
+        for event in data.get('events', [])[:limit]:
             status = event.get('status', {}).get('type', {})
             status_name = status.get('name', 'unknown')
 
@@ -637,6 +788,10 @@ class NewsMonitor:
         # Background thread
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        
+        # Skip first wave of news (guaranteed to be old)
+        self._first_poll = True
+        self._first_poll_skip_minutes = int(os.getenv('FIRST_POLL_SKIP_MINUTES', '5'))  # Skip first 5 minutes of news
 
     def start(self):
         """Start background monitoring."""
@@ -657,8 +812,21 @@ class NewsMonitor:
 
     def _poll_loop(self):
         """Main polling loop."""
+        first_poll_start_time = datetime.now(timezone.utc)
+        
         while not self._stop_event.is_set():
             try:
+                # Skip first wave of news (guaranteed to be old)
+                if self._first_poll:
+                    elapsed_minutes = (datetime.now(timezone.utc) - first_poll_start_time).total_seconds() / 60
+                    if elapsed_minutes < self._first_poll_skip_minutes:
+                        print(f"[NewsMonitor] Skipping first wave (waiting {self._first_poll_skip_minutes - elapsed_minutes:.1f} more minutes)...")
+                        self._stop_event.wait(self.poll_interval)
+                        continue
+                    else:
+                        self._first_poll = False
+                        print(f"[NewsMonitor] First wave skip complete, now processing live news")
+                
                 self._poll_all_sources()
             except Exception as e:
                 print(f"[NewsMonitor] Poll error: {e}")
@@ -667,46 +835,87 @@ class NewsMonitor:
             self._stop_event.wait(self.poll_interval)
 
     def _poll_all_sources(self):
-        """Poll all sources for all sports."""
+        """Poll all sources for all sports. Nitter first (primary), ESPN as fallback.
+        
+        Only processes items with timestamps within 5 minutes of current time.
+        This happens BEFORE any filtering to save LLM costs.
+        """
+        now = datetime.now(timezone.utc)
+        cutoff_time = now - timedelta(minutes=5)  # 5 minute threshold
+        
         for sport in self.sports:
-            # ESPN sources
-            injuries = self.espn.get_injuries(sport)
-            for event in injuries:
-                self._process_event(event)
-
-            news = self.espn.get_news(sport)
-            for event in news:
-                self._process_event(event)
-
-            updates = self.espn.get_game_updates(sport)
-            for event in updates:
-                self._process_event(event)
-            
-            # Nitter RSS sources
+            # Nitter RSS sources (PRIMARY - fastest breaking news)
             if self.nitter:
+                # Nitter parser now uses 5-minute threshold internally
                 nitter_events = self.nitter.get_news(sport)
                 for event in nitter_events:
+                    # Double-check timestamp BEFORE processing (defense in depth)
+                    if event.detected_at >= cutoff_time:
+                        self._process_event(event)
+                    else:
+                        age_seconds = (now - event.detected_at).total_seconds()
+                        print(f"[NewsMonitor] Skipping old Nitter event (age: {age_seconds:.0f}s): {event.headline[:50]}...")
+            
+            # ESPN sources (FALLBACK - only if Nitter didn't catch it or for verification)
+            # Only fetch newest items, timestamp-checked within 5 minutes
+            injuries = self.espn.get_injuries(sport, limit=10)  # Limit to 10 most recent injuries
+            for event in injuries:
+                # Timestamp check happens in ESPN parser, but verify here too
+                if event.detected_at >= cutoff_time:
                     self._process_event(event)
+                else:
+                    age_seconds = (now - event.detected_at).total_seconds()
+                    print(f"[NewsMonitor] Skipping old ESPN injury (age: {age_seconds:.0f}s): {event.headline[:50]}...")
+
+            news = self.espn.get_news(sport, limit=1)  # Only newest article
+            for event in news:
+                if event.detected_at >= cutoff_time:
+                    self._process_event(event)
+                else:
+                    age_seconds = (now - event.detected_at).total_seconds()
+                    print(f"[NewsMonitor] Skipping old ESPN news (age: {age_seconds:.0f}s): {event.headline[:50]}...")
+
+            updates = self.espn.get_game_updates(sport, limit=5)  # Only 5 most recent game events
+            for event in updates:
+                if event.detected_at >= cutoff_time:
+                    self._process_event(event)
+                else:
+                    age_seconds = (now - event.detected_at).total_seconds()
+                    print(f"[NewsMonitor] Skipping old ESPN update (age: {age_seconds:.0f}s): {event.headline[:50]}...")
 
     def _process_event(self, event: NewsEvent):
-        """Process a new event."""
-        # Skip if already seen
+        """Process a new event.
+        
+        STRICT: Only processes events that have already passed timestamp checks.
+        This ensures we only process NEW information (within 5 minutes).
+        """
+        # Skip if already seen (by event_id)
         if event.event_id in self.events_by_id:
+            return
+        
+        # Final timestamp check (defense in depth)
+        now = datetime.now(timezone.utc)
+        age_seconds = (now - event.detected_at).total_seconds()
+        if age_seconds > 300:  # 5 minute threshold (300 seconds)
+            print(f"[NewsMonitor] Rejecting old event in _process_event (age: {age_seconds:.0f}s): {event.headline[:50]}...")
             return
 
         # Store
         self.events_by_id[event.event_id] = event
         self.all_events.append(event)
 
-        # Queue for strategist
+        # Queue for strategist (only NEW events within 5 minutes)
         self.event_queue.put(event)
 
         # Callback
         if self.on_news:
             self.on_news(event)
 
-        # Log
-        print(f"[NewsMonitor] New: [{event.impact.value}] {event.headline}")
+        # Log with source information
+        source_display = event.source
+        if source_display.startswith('nitter_'):
+            source_display = f"@{source_display.replace('nitter_', '')}"
+        print(f"[NewsMonitor] New [{event.impact.value}] from {source_display}: {event.headline}")
 
     def get_pending_events(self, max_events: int = 10) -> List[NewsEvent]:
         """Get pending events from queue."""

@@ -120,12 +120,14 @@ class StrategyEvolver:
         self,
         memory: TradeMemory = None,
         storage_path: str = "strategy_versions.json",
-        evolution_interval_hours: float = 4.0,
+        evolution_interval_hours: float = None,  # Default from env var
         min_trades_to_evolve: int = 10,
     ):
         self.memory = memory or get_trade_memory()
         self.storage_path = Path(storage_path)
-        self.evolution_interval_hours = evolution_interval_hours
+        # Cost optimization: Allow evolution interval to be configured (longer = fewer calls)
+        # Default: 30 minutes (0.5 hours) for more frequent but lighter evolution
+        self.evolution_interval_hours = evolution_interval_hours or float(os.getenv('EVOLVER_INTERVAL_HOURS', '0.5'))  # Default: 30min instead of 12h
         self.min_trades_to_evolve = min_trades_to_evolve
 
         # Version history
@@ -239,7 +241,8 @@ class StrategyEvolver:
         self._stop_event.clear()
         self._thread = threading.Thread(target=self._evolution_loop, daemon=True)
         self._thread.start()
-        print(f"[StrategyEvolver] Background evolution started (every {self.evolution_interval_hours}h)")
+        interval_display = f"{self.evolution_interval_hours * 60:.0f}min" if self.evolution_interval_hours < 1 else f"{self.evolution_interval_hours}h"
+        print(f"[StrategyEvolver] Background evolution started (every {interval_display})")
 
     def stop_background_evolution(self):
         """Stop background evolution."""
@@ -322,22 +325,29 @@ class StrategyEvolver:
             return None
 
         # Parse and create new version
-        new_version = self._parse_evolution_response(response)
-
-        if not new_version:
+        parse_result = self._parse_evolution_response(response)
+        if not parse_result or parse_result[0] is None:
             print("[StrategyEvolver] Evolution failed - couldn't parse response")
             return None
+        
+        new_version, short_description = parse_result
 
         # Add to history
         self.versions.append(new_version)
         old_version = self.current_version
+        old_version_id = old_version.version_id if old_version else "none"
+        
+        # Store old rules/params for comparison
+        old_rules = old_version.rules.copy() if old_version else []
+        old_params = old_version.parameters.copy() if old_version else {}
+        
         self.current_version = new_version
         self.last_evolution = datetime.now(timezone.utc)
 
         # Record evolution
         self.evolution_history.append(EvolutionRecord(
             timestamp=datetime.now(timezone.utc),
-            from_version=old_version.version_id if old_version else "none",
+            from_version=old_version_id,
             to_version=new_version.version_id,
             trigger="scheduled" if not force else "forced",
             analysis=new_version.reasoning,
@@ -345,9 +355,87 @@ class StrategyEvolver:
         ))
 
         self._save()
+        
+        # Use short_description from parsing, or generate fallback
+        if not short_description:
+            # Fallback: generate from changes
+            if new_version.changes_from_parent:
+                if len(new_version.changes_from_parent) == 1:
+                    short_description = new_version.changes_from_parent[0][:200]
+                elif len(new_version.changes_from_parent) <= 3:
+                    short_description = "; ".join([c[:60] for c in new_version.changes_from_parent[:3]])
+                else:
+                    short_description = f"{len(new_version.changes_from_parent)} changes: " + "; ".join([c[:40] for c in new_version.changes_from_parent[:2]]) + "..."
+            elif new_version.reasoning:
+                # Extract first sentence or first 150 chars
+                first_sentence = new_version.reasoning.split('.')[0] if '.' in new_version.reasoning else new_version.reasoning[:150]
+                short_description = first_sentence[:200]
+        
+        # Log to database
+        try:
+            from .db_logger import get_db_logger
+            db_logger = get_db_logger()
+            db_logger.log_strategy_version(new_version)
+            db_logger.log_strategy_evolution(
+                from_version=old_version_id,
+                to_version=new_version.version_id,
+                trigger="scheduled" if not force else "forced",
+                short_description=short_description,
+                analysis=new_version.reasoning[:1000] if new_version.reasoning else None,
+                changes=new_version.changes_from_parent,
+                outcome="pending",
+            )
+        except Exception as e:
+            print(f"[StrategyEvolver] Error logging to database: {e}")
 
         print(f"[StrategyEvolver] Evolved to {new_version.version_id}")
-        print(f"[StrategyEvolver] Changes: {new_version.changes_from_parent}")
+        print(f"[StrategyEvolver] === STRATEGY EVOLUTION SUMMARY ===")
+        print(f"[StrategyEvolver] From: {old_version_id} → To: {new_version.version_id}")
+        if short_description:
+            print(f"[StrategyEvolver] Short description: {short_description}")
+        
+        # Show rule changes
+        if old_rules != new_version.rules:
+            print(f"[StrategyEvolver] === RULE CHANGES ===")
+            old_set = set(old_rules)
+            new_set = set(new_version.rules)
+            added = new_set - old_set
+            removed = old_set - new_set
+            
+            if removed:
+                print(f"[StrategyEvolver] REMOVED RULES:")
+                for rule in removed:
+                    print(f"[StrategyEvolver]   - {rule}")
+            
+            if added:
+                print(f"[StrategyEvolver] ADDED RULES:")
+                for rule in added:
+                    print(f"[StrategyEvolver]   + {rule}")
+            
+            print(f"[StrategyEvolver] === ALL CURRENT RULES ({len(new_version.rules)}) ===")
+            for i, rule in enumerate(new_version.rules, 1):
+                marker = "  " if rule in old_set else "+ "
+                print(f"[StrategyEvolver]   {marker}{i}. {rule}")
+        else:
+            print(f"[StrategyEvolver] Rules unchanged ({len(new_version.rules)} rules)")
+        
+        # Show parameter changes
+        param_changes = False
+        for key, value in new_version.parameters.items():
+            old_value = old_params.get(key)
+            if old_value != value:
+                if not param_changes:
+                    print(f"[StrategyEvolver] === PARAMETER CHANGES ===")
+                    param_changes = True
+                print(f"[StrategyEvolver]   {key}: {old_value} → {value}")
+        
+        if not param_changes:
+            print(f"[StrategyEvolver] Parameters unchanged")
+        
+        if new_version.changes_from_parent:
+            print(f"[StrategyEvolver] === LLM REPORTED CHANGES ===")
+            for change in new_version.changes_from_parent:
+                print(f"[StrategyEvolver]   • {change}")
 
         return new_version
 
@@ -437,6 +525,7 @@ Respond with JSON:
         "Change 1 from previous version",
         "Change 2 from previous version"
     ],
+    "short_description": "Brief 1-2 sentence summary of key changes (max 200 chars)",
     "expected_improvement": "What improvement you expect from these changes"
 }}
 """
@@ -451,6 +540,10 @@ Respond with JSON:
             return None
 
         try:
+            # Cost optimization: Reduce thinking budget and max_tokens (configurable via env var)
+            thinking_budget = int(os.getenv('EVOLVER_THINKING_BUDGET', '5000'))  # Reduced default: 5k instead of 10k
+            max_tokens = int(os.getenv('EVOLVER_MAX_TOKENS', '8000'))  # Reduced default: 8k instead of 16k
+            
             response = requests.post(
                 'https://api.anthropic.com/v1/messages',
                 headers={
@@ -459,11 +552,11 @@ Respond with JSON:
                     'content-type': 'application/json',
                 },
                 json={
-                    'model': 'claude-sonnet-4-20250514',
-                    'max_tokens': 16000,
+                    'model': os.getenv('EVOLVER_MODEL', 'claude-sonnet-4-20250514'),
+                    'max_tokens': max_tokens,
                     'thinking': {
                         'type': 'enabled',
-                        'budget_tokens': 10000,
+                        'budget_tokens': thinking_budget,
                     },
                     'messages': [{'role': 'user', 'content': prompt}],
                 },
@@ -482,8 +575,8 @@ Respond with JSON:
             print(f"[StrategyEvolver] LLM error: {e}")
             return None
 
-    def _parse_evolution_response(self, response: str) -> Optional[StrategyVersion]:
-        """Parse evolution response into new version."""
+    def _parse_evolution_response(self, response: str) -> Tuple[Optional[StrategyVersion], Optional[str]]:
+        """Parse evolution response into new version. Returns (version, short_description)."""
         try:
             # Extract JSON
             if '```json' in response:
@@ -495,7 +588,12 @@ Respond with JSON:
 
             version_id = f"v{len(self.versions)}_{datetime.now().strftime('%Y%m%d%H%M%S')}"
 
-            return StrategyVersion(
+            # Extract short_description from LLM response
+            short_description = data.get('short_description', None)
+            if short_description:
+                short_description = short_description[:200]  # Enforce max length
+
+            version = StrategyVersion(
                 version_id=version_id,
                 created_at=datetime.now(timezone.utc),
                 parent_version=self.current_version.version_id if self.current_version else None,
@@ -505,10 +603,12 @@ Respond with JSON:
                 changes_from_parent=data.get('changes', []),
             )
 
+            return version, short_description
+
         except Exception as e:
             print(f"[StrategyEvolver] Parse error: {e}")
             print(f"[StrategyEvolver] Response: {response[:500]}")
-            return None
+            return None, None
 
     def rollback(self) -> bool:
         """Rollback to previous version."""

@@ -50,8 +50,9 @@ class FastFilterLLM:
             min_confidence: Minimum confidence to proceed (0.0-1.0)
             api_key: Anthropic API key (defaults to env var)
         """
-        self.model = model
-        self.min_confidence = min_confidence
+        # Cost optimization: Allow min_confidence to be configured via env var (filter more aggressively)
+        self.model = model or os.getenv('FAST_FILTER_MODEL', 'claude-3-haiku-20240307')
+        self.min_confidence = min_confidence or float(os.getenv('FAST_FILTER_MIN_CONFIDENCE', '0.75'))  # Increased default: 0.75 instead of 0.7
         self.api_key = api_key or os.environ.get('ANTHROPIC_API_KEY')
         
         if not self.api_key:
@@ -199,7 +200,7 @@ Quickly determine if this news is worth analyzing for trading:
 3. **Novel**: Is this news new and actionable?
    - Just broke (< 5 minutes) = novel
    - Already known/stale = not novel
-   - Already priced in = not novel
+   - Already priced in = not novel (check price movements - if market moved 3+ cents in last 5min, likely priced in)
 
 Respond with JSON only:
 {{

@@ -7,8 +7,9 @@ Uses evolvable workspace files for sources and parsing rules.
 
 import os
 import re
+import json
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Optional, Tuple
 from dataclasses import dataclass
 import requests
@@ -59,6 +60,14 @@ class NitterRSSParser:
         
         # Cache for seen tweets (prevent duplicates)
         self._seen_tweet_ids: set = set()
+        
+        # Track last seen timestamp and ID per source (for incremental fetching)
+        # Format: {username: {'last_timestamp': datetime, 'last_tweet_id': str}}
+        self._last_seen: Dict[str, Dict] = {}
+        
+        # Persist last seen state to disk
+        self._state_file = Path('data/nitter_last_seen.json')
+        self._load_last_seen_state()
     
     def _load_sources(self):
         """Load evolvable source list from workspace."""
@@ -83,14 +92,57 @@ class NitterRSSParser:
     
     def _load_default_sources(self):
         """Load default sources if workspace file doesn't exist."""
+        # Tier 1: Breaking news reporters (highest priority)
         self.tier1_sources = [
             {'username': 'ShamsCharania', 'priority': 10, 'sport': 'NBA'},
-            {'username': 'WojVerticalNBA', 'priority': 10, 'sport': 'NBA'},
             {'username': 'TheSteinLine', 'priority': 9, 'sport': 'NBA'},
         ]
-        self.tier2_sources = []
+        
+        # Tier 2: ESPN accounts and team Twitter accounts (team-specific news)
+        self.tier2_sources = [
+            # ESPN NBA accounts
+            {'username': 'ESPNNBA', 'priority': 8, 'sport': 'NBA'},
+            {'username': 'wojespn', 'priority': 8, 'sport': 'NBA'},
+            {'username': 'mcten', 'priority': 8, 'sport': 'NBA'},  # Lakers beat reporter
+            
+            # All 30 NBA team official Twitter accounts
+            {'username': 'ATLHawks', 'priority': 7, 'sport': 'NBA'},
+            {'username': 'celtics', 'priority': 7, 'sport': 'NBA'},
+            {'username': 'BrooklynNets', 'priority': 7, 'sport': 'NBA'},
+            {'username': 'hornets', 'priority': 7, 'sport': 'NBA'},
+            {'username': 'chicagobulls', 'priority': 7, 'sport': 'NBA'},
+            {'username': 'cavs', 'priority': 7, 'sport': 'NBA'},
+            {'username': 'dallasmavs', 'priority': 7, 'sport': 'NBA'},
+            {'username': 'nuggets', 'priority': 7, 'sport': 'NBA'},
+            {'username': 'DetroitPistons', 'priority': 7, 'sport': 'NBA'},
+            {'username': 'warriors', 'priority': 7, 'sport': 'NBA'},
+            {'username': 'HoustonRockets', 'priority': 7, 'sport': 'NBA'},
+            {'username': 'Pacers', 'priority': 7, 'sport': 'NBA'},
+            {'username': 'LAClippers', 'priority': 7, 'sport': 'NBA'},
+            {'username': 'Lakers', 'priority': 7, 'sport': 'NBA'},
+            {'username': 'memgrizz', 'priority': 7, 'sport': 'NBA'},
+            {'username': 'MiamiHEAT', 'priority': 7, 'sport': 'NBA'},
+            {'username': 'Bucks', 'priority': 7, 'sport': 'NBA'},
+            {'username': 'Timberwolves', 'priority': 7, 'sport': 'NBA'},
+            {'username': 'PelicansNBA', 'priority': 7, 'sport': 'NBA'},
+            {'username': 'nyknicks', 'priority': 7, 'sport': 'NBA'},
+            {'username': 'okcthunder', 'priority': 7, 'sport': 'NBA'},
+            {'username': 'OrlandoMagic', 'priority': 7, 'sport': 'NBA'},
+            {'username': 'sixers', 'priority': 7, 'sport': 'NBA'},
+            {'username': 'Suns', 'priority': 7, 'sport': 'NBA'},
+            {'username': 'trailblazers', 'priority': 7, 'sport': 'NBA'},
+            {'username': 'SacramentoKings', 'priority': 7, 'sport': 'NBA'},
+            {'username': 'spurs', 'priority': 7, 'sport': 'NBA'},
+            {'username': 'Raptors', 'priority': 7, 'sport': 'NBA'},
+            {'username': 'utahjazz', 'priority': 7, 'sport': 'NBA'},
+            {'username': 'WashWizards', 'priority': 7, 'sport': 'NBA'},
+        ]
+        
+        # Tier 3: Lower priority (can be added later if needed)
         self.tier3_sources = []
-        self.all_sources = self.tier1_sources
+        
+        # Combine all sources
+        self.all_sources = self.tier1_sources + self.tier2_sources + self.tier3_sources
     
     def _load_rules(self):
         """Load evolvable parsing rules from workspace."""
@@ -127,6 +179,39 @@ class NitterRSSParser:
         self.rest_keywords = ['rest', 'load management', 'sitting out']
         self.suspension_keywords = ['suspended', 'suspension', 'ejected']
         self.weather_keywords = ['postponed', 'delayed', 'weather', 'rain', 'snow']
+    
+    def _load_last_seen_state(self):
+        """Load last seen timestamps and IDs from disk."""
+        if self._state_file.exists():
+            try:
+                with open(self._state_file, 'r') as f:
+                    data = json.load(f)
+                    for username, state in data.items():
+                        self._last_seen[username] = {
+                            'last_timestamp': datetime.fromisoformat(state['last_timestamp']),
+                            'last_tweet_id': state['last_tweet_id'],
+                        }
+            except Exception as e:
+                print(f"[NitterParser] Error loading last seen state: {e}")
+    
+    def _save_last_seen_state(self):
+        """Save last seen timestamps and IDs to disk."""
+        try:
+            # Ensure directory exists
+            self._state_file.parent.mkdir(parents=True, exist_ok=True)
+            
+            # Convert to JSON-serializable format
+            data = {}
+            for username, state in self._last_seen.items():
+                data[username] = {
+                    'last_timestamp': state['last_timestamp'].isoformat(),
+                    'last_tweet_id': state['last_tweet_id'],
+                }
+            
+            with open(self._state_file, 'w') as f:
+                json.dump(data, f, indent=2)
+        except Exception as e:
+            print(f"[NitterParser] Error saving last seen state: {e}")
     
     def fetch_feed(self, username: str, max_tweets: int = 20) -> List[Tweet]:
         """
@@ -373,25 +458,68 @@ class NitterRSSParser:
         username: str,
         max_tweets: int = 20,
         sport: str = 'NBA',
+        max_age_minutes: int = 5,  # Changed to minutes, default 5 minutes
     ) -> List[NewsEvent]:
         """
         Fetch and parse tweets into NewsEvent objects.
+        
+        INCREMENTAL: Only processes NEW tweets (not seen before).
+        Stops fetching as soon as it hits a tweet we've already seen.
         
         Args:
             username: Twitter username to fetch
             max_tweets: Maximum tweets to fetch
             sport: Sport type
+            max_age_minutes: Maximum age of events to process in minutes (default: 5 minutes)
             
         Returns:
-            List of NewsEvent objects
+            List of NewsEvent objects (only NEW ones)
         """
         tweets = self.fetch_feed(username, max_tweets)
         events = []
         
+        # Calculate cutoff time for filtering old events (5 minutes)
+        now = datetime.now(timezone.utc)
+        cutoff_time = now - timedelta(minutes=max_age_minutes)
+        
+        # Get last seen state for this source
+        last_seen_state = self._last_seen.get(username)
+        last_seen_timestamp = last_seen_state['last_timestamp'] if last_seen_state else None
+        last_seen_id = last_seen_state['last_tweet_id'] if last_seen_state else None
+        
+        # Track newest timestamp and ID for this fetch
+        newest_timestamp = None
+        newest_id = None
+        
         for tweet in tweets:
-            # Skip if already seen
-            if tweet.id in self._seen_tweet_ids:
+            # INCREMENTAL: Stop if we hit a tweet we've already seen (by ID)
+            # RSS feeds are chronological, so if we see a known ID, all older ones are also known
+            if tweet.id in self._seen_tweet_ids or tweet.id == last_seen_id:
+                print(f"[NitterParser] Hit already-seen tweet @{username}, stopping fetch (ID: {tweet.id[:10]}...)")
+                break
+            
+            # INCREMENTAL: Stop if tweet is older than last seen timestamp
+            if last_seen_timestamp and tweet.published_at <= last_seen_timestamp:
+                print(f"[NitterParser] Hit tweet older than last seen @{username}, stopping fetch")
+                break
+            
+            # CRITICAL: Skip if tweet is too old (older than max_age_minutes)
+            # This happens BEFORE any processing to save resources
+            if tweet.published_at < cutoff_time:
+                age_seconds = (now - tweet.published_at).total_seconds()
+                print(f"[NitterParser] Skipping old tweet from @{username} (age: {age_seconds:.0f}s): {tweet.text[:50]}...")
                 continue
+            
+            # Only process tweets within 5 minutes of current time
+            age_seconds = (now - tweet.published_at).total_seconds()
+            if age_seconds > max_age_minutes * 60:
+                print(f"[NitterParser] Skipping tweet outside 5-minute window (age: {age_seconds:.0f}s): {tweet.text[:50]}...")
+                continue
+            
+            # Track newest tweet for this source
+            if newest_timestamp is None or tweet.published_at > newest_timestamp:
+                newest_timestamp = tweet.published_at
+                newest_id = tweet.id
             
             # Extract entities
             teams, players = self.extract_entities(tweet.text, sport)
@@ -425,17 +553,27 @@ class NitterRSSParser:
             events.append(event)
             self._seen_tweet_ids.add(tweet.id)
         
+        # Update last seen state for this source (only if we found new tweets)
+        if newest_timestamp and newest_id:
+            self._last_seen[username] = {
+                'last_timestamp': newest_timestamp,
+                'last_tweet_id': newest_id,
+            }
+            self._save_last_seen_state()
+        
         return events
     
-    def poll_all_sources(self, sport: str = 'NBA') -> List[NewsEvent]:
+    def poll_all_sources(self, sport: str = 'NBA', max_tweets_per_source: int = 1, max_age_minutes: int = 1) -> List[NewsEvent]:
         """
         Poll all configured sources for a sport.
         
         Args:
             sport: Sport type to poll for
+            max_tweets_per_source: Maximum tweets to fetch per source (default: 1 for frequent polling)
+            max_age_minutes: Maximum age of events to process in minutes (default: 5 minutes)
             
         Returns:
-            List of NewsEvent objects from all sources
+            List of NewsEvent objects from all sources (only NEW items within 1 minute)
         """
         all_events = []
         
@@ -451,11 +589,18 @@ class NitterRSSParser:
                 continue
             
             try:
-                events = self.parse_to_news_events(username, max_tweets=20, sport=sport)
+                # Only fetch newest tweet(s) since we're polling frequently (every 10s)
+                # Filter out events older than 5 minutes BEFORE any processing
+                events = self.parse_to_news_events(username, max_tweets=max_tweets_per_source, sport=sport, max_age_minutes=max_age_minutes)
+                if events:
+                    print(f"[NitterParser] Fetched {len(events)} new event(s) from @{username}")
                 all_events.extend(events)
-                print(f"[NitterParser] Fetched {len(events)} events from @{username}")
+                if events:
+                    print(f"[NitterParser] Fetched {len(events)} new event(s) from @{username}")
             except Exception as e:
-                print(f"[NitterParser] Error polling @{username}: {e}")
+                # Only log non-404 errors to avoid spam
+                if '404' not in str(e):
+                    print(f"[NitterParser] Error polling @{username}: {e}")
         
         return all_events
 
